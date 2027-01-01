@@ -54,6 +54,7 @@ NAV = [
         P("开始", "index.md", "/docs/"),
         P("常见问题", "startup/faq.md", "/docs/faq/"),
         P("API", "api/index.md", "/docs/api/"),
+        P("群组", "groups.md", "/docs/groups/"),
     ]),
     F("安装", "/docs/installation/", [
         P("安装", "startup/index.md", "/docs/installation/"),
@@ -451,8 +452,9 @@ def highlight_code(html):
             lexer = get_lexer_by_name(lang, stripall=False)
         except Exception:
             return "<pre><code>%s</code></pre>" % html_mod.escape(code)
-        formatter = HtmlFormatter(cssclass="highlight", wrapcode=True, nowrap=False)
-        return '<pre class="shiki">%s</pre>' % pyg_highlight(code, lexer, formatter)
+        formatter = HtmlFormatter(nowrap=True)
+        body = pyg_highlight(code, lexer, formatter).rstrip("\n")
+        return '<pre class="highlight"><code>%s</code></pre>' % body
 
     return CODE_RE.sub(repl, html)
 
@@ -502,16 +504,37 @@ def render_sidebar(current_url):
     return "".join(parts)
 
 
+ICON_CHEVRON = ('<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" '
+                'fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" '
+                'stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>')
+
+
+def folder_has_page(n):
+    """文件夹是否有自己的 index 页（source 或首个子页与其 url 相同）。"""
+    if n.get("source"):
+        return True
+    return any(c["url"] == n["url"] for c in n["children"])
+
+
 def render_sidebar_item(n, current_url):
     is_current = n["url"] == current_url
     if n["children"]:
-        active = current_url.startswith(n["url"])
-        cls = "folder active" if active else "folder"
+        # 当前页是否位于该子树内（含自身），是则自动展开
+        in_path = is_current or current_url.startswith(n["url"])
+        open_cls = " open" if in_path else ""
+        head = ('<div class="folder-head%s">' % (" active" if is_current else ""))
+        if folder_has_page(n):
+            head += '<a class="sidebar-item" href="%s">%s</a>' % (U(n["url"]), html_mod.escape(n["title"]))
+        else:
+            head += '<span class="sidebar-item">%s</span>' % html_mod.escape(n["title"])
+        head += ('<button class="folder-toggle" type="button" aria-expanded="%s" '
+                 'aria-label="展开或折叠子目录">%s</button>' % ("true" if in_path else "false", ICON_CHEVRON))
+        head += "</div>"
         inner = "".join(render_sidebar_item(c, current_url) for c in n["children"])
-        return ('<li class="%s"><a class="sidebar-item sidebar-folder-item" href="%s">%s</a>'
-                '<ul>%s</ul></li>') % (cls, U(n["url"]), html_mod.escape(n["title"]), inner)
-    cls = "active" if is_current else ""
-    return '<li class="%s"><a class="sidebar-item" href="%s">%s</a></li>' % (
+        return ('<li class="sidebar-folder%s">%s<ul class="folder-children">%s</ul></li>'
+                % (open_cls, head, inner))
+    cls = " active" if is_current else ""
+    return '<li%s><a class="sidebar-item" href="%s">%s</a></li>' % (
         cls, U(n["url"]), html_mod.escape(n["title"]))
 
 
@@ -671,6 +694,9 @@ def build():
         write_page(url, title, body, toc_html, desc)
         print("built", url)
 
+    # 2.5 无 index 的文件夹：生成子页目录页
+    build_folder_indexes()
+
     # 3. 目录页（/）
     build_directory()
     # 4. 404
@@ -678,6 +704,45 @@ def build():
     # 5. search 索引
     build_search_index(pages)
     print("done:", OUT)
+
+
+
+def collect_folder_indexes(nodes, out):
+    for n in nodes:
+        if n["children"] and not folder_has_page(n):
+            out.append(n)
+        collect_folder_indexes(n.get("children", []), out)
+
+
+def build_folder_indexes():
+    folders = []
+    collect_folder_indexes(NAV, folders)
+    for n in folders:
+        items = []
+
+        def collect(children):
+            for c in children:
+                if c["children"]:
+                    if folder_has_page(c):
+                        items.append((0, c["title"], c["url"]))
+                    collect(c["children"])
+                else:
+                    items.append((0, c["title"], c["url"]))
+
+        collect(n["children"])
+        body = ['<ul class="folder-index">']
+        for _, title, u in items:
+            body.append('<li><a href="%s">%s</a></li>' % (U(u), html_mod.escape(title)))
+        body.append("</ul>")
+        main_html = '<h1 id="%s">%s</h1>\n<article class="prose"><p>本节包含以下内容：</p>%s</article>' % (
+            slugify_unicode(n["title"]), html_mod.escape(n["title"]), "".join(body))
+        toc_html = ""
+        html = doc_page(n["title"], "", render_sidebar(n["url"]), main_content=main_html,
+                        toc_html=toc_html, current_url=n["url"])
+        path = OUT / n["url"].lstrip("/") / "index.html"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(html, encoding="utf-8")
+        print("built folder index", n["url"])
 
 
 def build_directory():

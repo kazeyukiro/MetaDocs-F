@@ -239,3 +239,16 @@ if (document.querySelector(".mermaid")) {
     pre.appendChild(btn);
   });
 })();
+
+/* ---------- 侧边栏文件夹折叠 ---------- */
+(function () {
+  document.querySelectorAll(".folder-toggle").forEach(function (btn) {
+    btn.addEventListener("click", function (e) {
+      e.preventDefault();
+      var li = btn.closest(".sidebar-folder");
+      if (!li) return;
+      var open = li.classList.toggle("open");
+      btn.setAttribute("aria-expanded", open ? "true" : "false");
+    });
+  });
+})();
