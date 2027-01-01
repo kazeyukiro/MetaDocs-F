@@ -70,8 +70,6 @@ NAV = [
         P("手册", "handbook/index.md", "/docs/manual/"),
         P("语法", "handbook/syntax.md", "/docs/manual/syntax/"),
         P("DNS", "handbook/dns.md", "/docs/manual/dns/"),
-        P("路由", "handbook/route.md", "/docs/manual/route/"),
-        P("出站", "handbook/out.md", "/docs/manual/outbound/"),
         F("yq", "/docs/manual/yq/", [
             P("简介", "handbook/yq/index.md", "/docs/manual/yq/"),
             P("命令", "handbook/yq/commands.md", "/docs/manual/yq/commands/"),
@@ -513,6 +511,36 @@ def highlight_code(html):
     return CODE_RE.sub(repl, html)
 
 
+def nav_children_of(url):
+    for n2 in NAV:
+        hit = {}
+
+        def walk(ns):
+            for c in ns:
+                if c["url"] == url:
+                    hit["children"] = c["children"]
+                walk(c.get("children", []))
+
+        walk(n2["children"])
+        if "children" in hit:
+            return hit["children"]
+    return []
+
+def fill_empty_body(url, body, toc):
+    """源文档无正文的页面：显示子页目录或「暂无内容」提示（纯导航，不捏造内容）。"""
+    if body.strip():
+        return body, toc
+    children = [c for c in nav_children_of(url) if c["url"] != url]
+    if children:
+        items = "".join(
+            '<li><a href="%s">%s</a></li>' % (U(c["url"]), html_mod.escape(c["title"]))
+            for c in children)
+        return ('<aside class="admonition" data-type="note" data-title="本节包含以下内容">'
+                '<ul class="folder-index">%s</ul></aside>' % items), toc
+    return ('<aside class="admonition" data-type="note" data-title="提示">'
+            '<p>本文档暂无内容。</p></aside>'), toc
+
+
 def render_page(src_rel):
     path = CONTENT / src_rel
     text = path.read_text(encoding="utf-8")
@@ -744,6 +772,7 @@ def build():
         pages[node["url"]] = (node_, title, body, toc, hide_toc, h1id)
 
     for url, (node, title, body, toc, hide_toc, h1id) in pages.items():
+        body, toc = fill_empty_body(url, body, toc)
         toc_html = render_toc(toc, hide_toc)
         desc = first_paragraph_text(body)
         write_page(url, title, body, toc_html, desc, h1id)
