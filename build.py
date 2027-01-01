@@ -5,6 +5,7 @@
 所有页面内容均来自 content/ 下的真实文档，不添加任何虚构内容。
 """
 import json
+import unicodedata
 import os
 import re
 import html as html_mod
@@ -297,6 +298,9 @@ def rewrite_link(target, src_dir):
 LINK_RE = re.compile(r"(\]\()([^)\s]+)(\)|\s\"[^)]*\)\))")
 
 
+REF_RE = re.compile(r"(?m)^(\s*\[[^\]]+\]:\s*)(<[^>]+>|\S+)([ \t]+.*)?$")
+
+
 def rewrite_links(text, src_rel):
     src_dir = Path(src_rel).parent
 
@@ -307,7 +311,16 @@ def rewrite_links(text, src_rel):
             return m.group(0)
         return m.group(1) + new + m.group(3)
 
-    return LINK_RE.sub(repl, text)
+    text = LINK_RE.sub(repl, text)
+
+    def repl_ref(m):
+        target = m.group(2).strip("<>")
+        new = rewrite_link(target, src_dir)
+        if new is None:
+            return m.group(0)
+        return m.group(1) + new + (m.group(3) or "")
+
+    return REF_RE.sub(repl_ref, text)
 
 
 def slugify_unicode(value, separator="-"):
@@ -395,8 +408,28 @@ def render_inner(text):
     return MD.convert(text)
 
 
+ICON_RE = re.compile(r":(material|octicons)-([a-z0-9-]+):")
+
+
+def inline_icons(text):
+    """mkdocs 图标语法 :material-x: / :octicons-x-24: -> 内联 SVG。"""
+    def repl(m):
+        name = m.group(2)
+        f = ROOT / "assets" / "icons" / ("%s-%s.svg" % (m.group(1), name))
+        if not f.exists():
+            return m.group(0)
+        svg = f.read_text(encoding="utf-8")
+        svg = re.sub(r"<svg([^>]*)>", lambda s: '<span class="md-icon"><svg%s>' % s.group(1), svg, count=1)
+        svg = svg.replace("</svg>", "</svg></span>", 1)
+        svg = svg.replace("<svg", '<svg aria-hidden="true" focusable="false"', 1)
+        return svg
+
+    return ICON_RE.sub(repl, text)
+
+
 def preprocess_md(text, src_rel):
     text = rewrite_links(text, src_rel)
+    text = inline_icons(text)
     # 代码围栏属性：```{.yaml linenums="1"} -> ```yaml
     out_lines = []
     for line in text.split("\n"):
@@ -415,10 +448,34 @@ H1_RE = re.compile(r"^#\s+(.+)\s*$", re.M)
 HEAD_IDS = {}
 
 
-def add_heading_ids(html):
+
+class HeadingSlugger:
+    """复刻 mkdocs (pymdownx.slugs) 的标题 id 规则：
+    ASCII slug 小写连字符；中文等空 slug -> _N（页内第 N 个空 slug 标题，含 h1）；
+    重复 slug 追加 _1/_2。与 wiki.metacubex.one 实测一致。"""
+
+    def __init__(self):
+        self.used = {}
+        self.empty_n = 0
+
+    def slug(self, text):
+        text = re.sub(r"<[^>]+>", "", text)
+        text = html_mod.unescape(text)
+        text = unicodedata.normalize("NFKC", text)
+        text = text.encode("ascii", "ignore").decode("ascii").strip().lower()
+        text = re.sub(r"[^\w\s-]", "", text, flags=re.A)
+        text = re.sub(r"[-\s]+", "-", text).strip("-")
+        if not text:
+            self.empty_n += 1
+            return "_%d" % self.empty_n
+        n = self.used.get(text, 0)
+        self.used[text] = n + 1
+        return text if n == 0 else "%s_%d" % (text, n)
+
+
+def add_heading_ids(html, slugger):
     """为 h2/h3 生成 id，并收集目录。"""
     toc = []
-    counter = {}
     pattern = re.compile(r"<(h[23])>(.*?)</\1>", re.S)
 
     def strip_tags(s):
@@ -427,10 +484,7 @@ def add_heading_ids(html):
     def repl(m):
         tag, inner = m.group(1), m.group(2)
         text = strip_tags(inner)
-        base = slugify_unicode(text)
-        n = counter.get(base, 0)
-        counter[base] = n + 1
-        slug = base if n == 0 else "%s-%d" % (base, n)
+        slug = slugger.slug(text)
         toc.append((int(tag[1]), slug, text))
         return "<%s id=\"%s\">%s</%s>" % (tag, html_mod.escape(slug), inner, tag)
 
@@ -473,11 +527,13 @@ def render_page(src_rel):
     else:
         title = node["title"]
     text = preprocess_md(text, src_rel)
+    slugger = HeadingSlugger()
+    h1id = slugger.slug(title)
     body_html = render_inner(text)
     body_html = highlight_code(body_html)
-    body_html, toc = add_heading_ids(body_html)
+    body_html, toc = add_heading_ids(body_html, slugger)
     hide_toc = "toc" in (fm.get("hide") or [])
-    return node, title, body_html, toc, hide_toc
+    return node, title, body_html, toc, hide_toc, h1id
 
 
 # ---------------------------------------------------------------------------
@@ -617,12 +673,11 @@ def simple_page(title, description, main_content):
         base=BASE, header=header, layout=layout)
 
 
-def write_page(url, title, body_html, toc_html, description):
+def write_page(url, title, body_html, toc_html, description, h1id):
     path = OUT / url.lstrip("/")
     if url.endswith("/"):
         path = path / "index.html"
     path.parent.mkdir(parents=True, exist_ok=True)
-    h1id = slugify_unicode(title)
     main_content = '<h1 id="%s">%s</h1>\n<article class="prose">%s</article>' % (
         h1id, html_mod.escape(title), body_html)
     if url == "/docs/":
@@ -685,13 +740,13 @@ def build():
     # 2. 文档页
     pages = {}
     for src, node in SRC_MAP.items():
-        node_, title, body, toc, hide_toc = render_page(src)
-        pages[node["url"]] = (node_, title, body, toc, hide_toc)
+        node_, title, body, toc, hide_toc, h1id = render_page(src)
+        pages[node["url"]] = (node_, title, body, toc, hide_toc, h1id)
 
-    for url, (node, title, body, toc, hide_toc) in pages.items():
+    for url, (node, title, body, toc, hide_toc, h1id) in pages.items():
         toc_html = render_toc(toc, hide_toc)
         desc = first_paragraph_text(body)
-        write_page(url, title, body, toc_html, desc)
+        write_page(url, title, body, toc_html, desc, h1id)
         print("built", url)
 
     # 2.5 无 index 的文件夹：生成子页目录页
@@ -734,8 +789,9 @@ def build_folder_indexes():
         for _, title, u in items:
             body.append('<li><a href="%s">%s</a></li>' % (U(u), html_mod.escape(title)))
         body.append("</ul>")
+        h1id = HeadingSlugger().slug(n["title"])
         main_html = '<h1 id="%s">%s</h1>\n<article class="prose"><p>本节包含以下内容：</p>%s</article>' % (
-            slugify_unicode(n["title"]), html_mod.escape(n["title"]), "".join(body))
+            h1id, html_mod.escape(n["title"]), "".join(body))
         toc_html = ""
         html = doc_page(n["title"], "", render_sidebar(n["url"]), main_content=main_html,
                         toc_html=toc_html, current_url=n["url"])
@@ -771,7 +827,8 @@ def build_directory():
                 body.append("<li>%s</li>" % html_mod.escape(title))
         body.append("</ul>")
     body.append("</div>")
-    html = simple_page("目录", "文档目录", '<article class="prose">%s</article>' % "".join(body))
+    h1id = HeadingSlugger().slug("目录")
+    html = simple_page("目录", "文档目录", '<h1 id="%s">目录</h1>\n<article class="prose">%s</article>' % (h1id, "".join(body)))
     (OUT / "index.html").parent.mkdir(parents=True, exist_ok=True)
     (OUT / "index.html").write_text(html, encoding="utf-8")
 
@@ -783,7 +840,7 @@ def build_404():
 
 def build_search_index(pages):
     entries = []
-    for url, (node, title, body, toc, hide) in pages.items():
+    for url, (node, title, body, toc, hide, h1id) in pages.items():
         text = re.sub(r"<script.*?</script>|<style.*?</style>", "", body, flags=re.S)
         text = re.sub(r"<[^>]+>", " ", text)
         text = re.sub(r"\s+", " ", text).strip()
